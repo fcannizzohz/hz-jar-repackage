@@ -45,7 +45,8 @@ for d in rep["dependencies"]:
             v = d["version"] + " (verified)"
         elif fp:
             vs = fp["versions"]
-            v = (vs[0] if len(vs) == 1 else f"{vs[0]}..{vs[-1]}") + " (fingerprint)"
+            sc = fp.get("score", 1.0)
+            v = (vs[0] if len(vs) == 1 else f"{vs[0]}..{vs[-1]}") + (" (fingerprint)" if sc >= 1.0 else f" (closest, {sc:.0%} API match)")
         else:
             v = (d["version"] or "?") + " (unverified)"
         lines.append(key.replace(":", "\\:").replace(" ", "\\ ") + "=" + v)   # java.util.Properties escaping

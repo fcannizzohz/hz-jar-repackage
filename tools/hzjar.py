@@ -399,6 +399,7 @@ def fingerprint(hz, location, g, a, limit=30, around=None):
         log(f"  cannot list versions of {g}:{a}: {e}")
         return []
     versions = [v for v in versions if not re.search(r"(?i)(alpha|beta|rc|m\d|snapshot)", v)]
+    all_versions = versions
     def mm(v):
         m = re.match(r"(\d+)\.(\d+)", v)
         return (int(m.group(1)), int(m.group(2))) if m else None
@@ -414,6 +415,19 @@ def fingerprint(hz, location, g, a, limit=30, around=None):
             scored.append((verify_version(hz, location, g, a, v), v))
         except Exception:  # noqa: BLE001
             continue
+    # No exact match near the declared version (the metadata can describe another copy of the library):
+    # widen the search one minor version at a time, in both directions, until the API matches exactly.
+    if around and mm(around) and (not scored or max(s for s, _ in scored) < 1.0):
+        ma, mi = mm(around)
+        for d in range(2, 9):
+            ring = [v for v in all_versions if mm(v) and mm(v)[0] == ma and abs(mm(v)[1] - mi) == d]
+            for v in ring:
+                try:
+                    scored.append((verify_version(hz, location, g, a, v), v))
+                except Exception:  # noqa: BLE001
+                    continue
+            if scored and max(s for s, _ in scored) >= 1.0:
+                break
     if not scored:
         return []
     best = max(s for s, _ in scored)
