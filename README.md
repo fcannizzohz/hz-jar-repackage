@@ -122,8 +122,8 @@ bin/smoke-test.sh out/hazelcast-enterprise-5.6.0-json-20261213.jar
 # also assert versions: g:a:v, comma separated, @prefix for one copy
 SMOKE_EXPECT=org.json:json:20261213 bin/smoke-test.sh out/hazelcast-enterprise-5.6.0-json-20261213.jar
 
-# with the application's own jackson-annotations version
-SMOKE_JACKSON_ANNOTATIONS=2.19.2 bin/smoke-test.sh out/hazelcast-enterprise-5.6.0-jackson-2.23.1.jar
+# with the application's own jackson-annotations version (default: matches the jar's Jackson)
+SMOKE_JACKSON_ANNOTATIONS=2.18.1 bin/smoke-test.sh out/hazelcast-enterprise-5.6.0-jackson-2.23.1.jar
 ```
 
 The report prints to the console and is written to `build/smoke-report-<jar>.md` and `.json`.
@@ -269,8 +269,15 @@ The tests are organised **by bundled library**. Each library gets two kinds of t
 | commons-statistics, commons-numbers | | the binomial calls vector search makes; gamma and regularized gamma (continued fraction) |
 | Hazelcast core | member, client, map, Jet job, XML config, shutdown | |
 
-The classpath also carries `jackson-annotations` (`SMOKE_JACKSON_ANNOTATIONS`, default 2.18.1) and
-`slf4j-api`, as a typical application would. Without slf4j-api the vendor jar's vector collections and
+The catalogue covers what different Hazelcast versions bundle. 5.7 moved to Jackson 3
+(`tools.jackson`, with a Jackson 2 core and databind still bundled) and dropped the license-shaded
+Jackson copy. Tests of libraries a jar does not bundle are skipped and the report lists them as "not
+in this jar"; they do not fail the run.
+
+The classpath also carries `jackson-annotations` and `slf4j-api`, as a typical application would.
+Hazelcast leaves `com.fasterxml.jackson.annotation` unrelocated, so the annotations come from the
+application. The default is the version matching the newest Jackson in the jar under test (2.19.2 for
+5.6.0, 2.22 for 5.7.2). Set `SMOKE_JACKSON_ANNOTATIONS` to the version the application really uses. Without slf4j-api the vendor jar's vector collections and
 JDBC data connections fail: the bundled jvector and HikariCP log through an unrelocated `org.slf4j`.
 
 **Report.** A console table, plus `build/smoke-report-<jar>.md` and `.json`. One row per library with:
@@ -302,6 +309,7 @@ generated relocation rules are the vendor's rules, so an upgrade changes the lib
 | replacement                                                                | diff | linkage | smoke |
 |----------------------------------------------------------------------------|------|---------|-------|
 | org.json 20250107 -> 20261213                                              | OK   | PASS    | PASS  |
+| 5.7.2: org.json 20260522 -> 20261213                                       | OK   | PASS    | PASS  |
 | jackson-core, jackson-jr-objects, jackson-jr-annotation-support 2.19.2 -> 2.23.1 (`com.hazelcast.shaded`) | OK | PASS | PASS with the application's jackson-annotations 2.19 or later; **FAIL** with 2.18.1 (see below) |
 | jackson-annotations 2.18.1 -> 2.23, jackson-core/databind/datatype-jsr310 2.18.1 -> 2.23.1 (`com.hazelcast.license.shaded`) | OK | PASS | PASS |
 | snakeyaml-engine 2.10 -> 3.2                                               | OK   | PASS    | PASS  |
@@ -317,6 +325,9 @@ leaves `com.fasterxml.jackson.annotation` unrelocated, so `JsonUtil` uses whatev
 After upgrading the bundled jackson-jr to 2.23.1, `JsonUtil` fails with `NoSuchMethodError` on
 `JsonAutoDetect$Value.construct` unless the application's jackson-annotations is 2.19 or later. An
 upgrade of a bundled library can therefore force an upgrade in the customer's application.
+
+In 5.7.2, `JsonUtil.toJson` rejects the map that `JsonUtil.mapFrom` returns (a jackson-jr 3
+`DeferredMap`), in the vendor jar too. The smoke test serialises a plain map instead.
 
 Things the smoke tests show about the vendor jar itself (5.6.0): commons-statistics is bundled without
 commons-rng, and commons-numbers-fraction without commons-numbers-core. The methods Hazelcast calls

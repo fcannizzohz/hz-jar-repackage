@@ -19,7 +19,6 @@ fi
 # jackson-annotations on the classpath, as a user application would have it: lets the smoke test
 # check that Jet's JsonUtil honours @JsonProperty (jackson-jr-annotation-support)
 fetch() { python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import hzjar; print(hzjar.fetch(*sys.argv[2:5], quiet=True))' "$ROOT/tools" "$@"; }
-ANNOTATIONS=$(fetch com.fasterxml.jackson.core jackson-annotations "${SMOKE_JACKSON_ANNOTATIONS:-2.18.1}")
 # slf4j-api, as almost every application has it: the bundled HikariCP and jvector log through an
 # unrelocated org.slf4j, so JDBC data connections and vector collections need it on the classpath
 SLF4J=$(fetch org.slf4j slf4j-api 2.0.16)
@@ -52,6 +51,29 @@ for d in rep["dependencies"]:
         lines.append(key.replace(":", "\\:").replace(" ", "\\ ") + "=" + v)   # java.util.Properties escaping
 open(sys.argv[3], "w").write("\n".join(lines) + "\n")
 PY
+# jackson-annotations stays unrelocated in the Hazelcast jar, so it comes from the application. Default:
+# the version that matches the newest Jackson bundled in the jar under test (annotations has no patch
+# releases from 2.20; Jackson 3.x pairs with annotations 2.2x). Override with SMOKE_JACKSON_ANNOTATIONS to
+# test the version the application actually uses.
+if [ -z "${SMOKE_JACKSON_ANNOTATIONS:-}" ]; then
+  SMOKE_JACKSON_ANNOTATIONS=$(python3 - "$VERSIONS" <<'PY'
+import sys, re
+best = (2, 18, 1)
+for line in open(sys.argv[1]):
+    k, _, v = line.partition("=")
+    m = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", v)
+    if not m:
+        continue
+    ver = tuple(int(x or 0) for x in m.groups())
+    if "com.fasterxml.jackson" in k and ver[0] == 2:
+        best = max(best, ver)
+    elif "tools.jackson" in k and ver[0] == 3:
+        best = max(best, (2, 20 + ver[1], 0))      # Jackson 3.N uses annotations 2.(20+N)
+print(f"2.{best[1]}" if best[1] >= 20 else ".".join(map(str, best)))
+PY
+)
+fi
+ANNOTATIONS=$(fetch com.fasterxml.jackson.core jackson-annotations "$SMOKE_JACKSON_ANNOTATIONS")
 REPORT="${SMOKE_REPORT:-$ROOT/build/smoke-report-$(basename "$JAR" .jar).md}"
 echo "Smoke test of $JAR with $JAVA"
 # The flags Hazelcast recommends on JDK 17+ (see the Hazelcast docs, "Running in modular Java").

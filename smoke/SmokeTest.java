@@ -91,6 +91,16 @@ public class SmokeTest {
                     S + "com.fasterxml.jackson.jr.ob", "Jet JsonUtil (JSON to maps and beans)"),
             new Lib("com.fasterxml.jackson.jr:jackson-jr-annotation-support", "com.fasterxml.jackson.jr:jackson-jr-annotation-support",
                     S + "com.fasterxml.jackson.jr.annotationsupport", "Jet JsonUtil honouring user Jackson annotations"),
+            new Lib("com.fasterxml.jackson.core:jackson-databind", "com.fasterxml.jackson.core:jackson-databind",
+                    S + "com.fasterxml.jackson.databind", "bundled since 5.7 (no direct use by Hazelcast classes found)"),
+            new Lib("tools.jackson.core:jackson-core", "tools.jackson.core:jackson-core", S + "tools.jackson.core",
+                    "Jackson 3 (5.7+): HazelcastJsonValue queries and indexes, Jet JSON"),
+            new Lib("tools.jackson.core:jackson-databind", "tools.jackson.core:jackson-databind", S + "tools.jackson.databind",
+                    "Jackson 3 (5.7+): used by jackson-jr"),
+            new Lib("tools.jackson.jr:jackson-jr-objects", "tools.jackson.jr:jackson-jr-objects", S + "tools.jackson.jr.ob",
+                    "Jackson 3 (5.7+): Jet JsonUtil (JSON to maps and beans)"),
+            new Lib("tools.jackson.jr:jackson-jr-annotation-support", "tools.jackson.jr:jackson-jr-annotation-support",
+                    S + "tools.jackson.jr.annotationsupport", "Jackson 3 (5.7+): Jet JsonUtil honouring user Jackson annotations"),
             new Lib(LIC + "com.fasterxml.jackson.core:jackson-annotations", "com.fasterxml.jackson.core:jackson-annotations",
                     LS + "com.fasterxml.jackson.annotation", "license key decoding (LicenseExtractorV7)"),
             new Lib(LIC + "com.fasterxml.jackson.core:jackson-core", "com.fasterxml.jackson.core:jackson-core",
@@ -150,6 +160,22 @@ public class SmokeTest {
     static HazelcastInstance client;
 
     static <T> T test(String name, String kind, List<String> libs, Callable<T> body) {
+        // Hazelcast versions bundle different libraries (5.7 moved to Jackson 3 and dropped the license-shaded copy):
+        // a direct test of a library that is not in this jar is skipped, and a Hazelcast test is attributed only
+        // to the libraries that are.
+        List<String> missing = libs.stream().filter(k -> !bundled(k)).toList();
+        if (!missing.isEmpty()) {
+            if (kind.equals("direct")) {
+                Result r = new Result(name, kind, libs);
+                r.status = Status.SKIP;
+                r.detail = "not bundled in this jar: " + String.join(", ", shortNames(missing));
+                RESULTS.add(r);
+                System.out.println(">> [" + String.join(", ", shortNames(libs)) + "] " + name);
+                System.out.println("   SKIP  " + r.detail);
+                return null;
+            }
+            libs = libs.stream().filter(k -> !missing.contains(k)).toList();
+        }
         Result r = new Result(name, kind, libs);
         RESULTS.add(r);
         long t0 = System.nanoTime();
@@ -374,7 +400,7 @@ public class SmokeTest {
 
         // ---------------- jackson-core, jackson-jr ----------------
         test("HazelcastJsonValue predicate queries on the member (nested, arrays)", "hazelcast",
-                L("com.fasterxml.jackson.core:jackson-core"), () -> {
+                L("com.fasterxml.jackson.core:jackson-core", "tools.jackson.core:jackson-core"), () -> {
                     needCluster();
                     IMap<Integer, HazelcastJsonValue> people = client.getMap("people");
                     for (int i = 0; i < 50; i++) {
@@ -387,7 +413,7 @@ public class SmokeTest {
                     check(people.values(Predicates.equal("tags[any]", "t1")).size() == 17, "array [any]");
                     return null;
                 });
-        test("HazelcastJsonValue sorted index on a JSON attribute", "hazelcast", L("com.fasterxml.jackson.core:jackson-core"), () -> {
+        test("HazelcastJsonValue sorted index on a JSON attribute", "hazelcast", L("com.fasterxml.jackson.core:jackson-core", "tools.jackson.core:jackson-core"), () -> {
             needCluster();
             IMap<Integer, HazelcastJsonValue> people = client.getMap("people");
             people.addIndex(IndexType.SORTED, "age");
@@ -412,14 +438,59 @@ public class SmokeTest {
             note("jackson-core " + call(f, "version"));
             return null;
         });
-        test("JsonUtil: JSON to map and back", "hazelcast",
-                L("com.fasterxml.jackson.jr:jackson-jr-objects", "com.fasterxml.jackson.core:jackson-core"), () -> {
-                    Map<String, Object> m = JsonUtil.mapFrom("{\"a\":1,\"b\":[true,\"x\"],\"c\":{\"d\":2.5}}");
-                    check(((Number) m.get("a")).intValue() == 1, "a != 1");
-                    check(JsonUtil.toJson(m).contains("\"d\":2.5"), "round trip");
+        test("jackson 3 core API: streaming parser and generator", "direct", L("tools.jackson.core:jackson-core"), () -> {
+            Object f = nw(S + "tools.jackson.core.json.JsonFactory");
+            Object rctx = call(cls(S + "tools.jackson.core.ObjectReadContext"), "empty");
+            Object p = call(f, "createParser", rctx, "{\"a\":[1,2.5,\"x\",true,null],\"b\":{}}");
+            int tokens = 0;
+            while (call(p, "nextToken") != null) {
+                tokens++;
+            }
+            check(tokens == 13, "tokens " + tokens);
+            StringWriter w = new StringWriter();
+            Object wctx = call(cls(S + "tools.jackson.core.ObjectWriteContext"), "empty");
+            Object g = call(f, "createGenerator", wctx, w);
+            call(g, "writeStartObject");
+            call(g, "writeStringProperty", "k", "v");
+            call(g, "writeEndObject");
+            call(g, "close");
+            check(w.toString().equals("{\"k\":\"v\"}"), "generated " + w);
+            note("jackson-core " + call(f, "version"));
+            return null;
+        });
+        test("jackson 3 databind API: JsonMapper round trip with java.time", "direct", L("tools.jackson.core:jackson-databind", "tools.jackson.core:jackson-core"), () -> {
+            Object om = nw(S + "tools.jackson.databind.json.JsonMapper");
+            Instant t = (Instant) call(om, "readValue", "\"2026-12-16T10:00:00Z\"", Instant.class);
+            check(t.equals(Instant.parse("2026-12-16T10:00:00Z")), "instant " + t);
+            String json = (String) call(om, "writeValueAsString", new TreeMap<>(Map.of("x", 1, "y", List.of("z"))));
+            check(json.equals("{\"x\":1,\"y\":[\"z\"]}"), "json " + json);
+            return null;
+        });
+        test("jackson 2 databind API (com.hazelcast.shaded): ObjectMapper round trip", "direct",
+                L("com.fasterxml.jackson.core:jackson-databind", "com.fasterxml.jackson.core:jackson-core"), () -> {
+                    Object om = nw(S + "com.fasterxml.jackson.databind.ObjectMapper");
+                    Map<?, ?> m = (Map<?, ?>) call(om, "readValue", "{\"a\":[1,{\"b\":null}],\"c\":1.5}", Map.class);
+                    check(m.size() == 2, "map " + m);
+                    String json = (String) call(om, "writeValueAsString", new TreeMap<>(Map.of("x", 1, "y", List.of("z"))));
+                    check(json.equals("{\"x\":1,\"y\":[\"z\"]}"), "json " + json);
                     return null;
                 });
-        test("JsonUtil: JSON to beans and back", "hazelcast", L("com.fasterxml.jackson.jr:jackson-jr-objects"), () -> {
+        test("JsonUtil: JSON to map, map to JSON", "hazelcast",
+                L("com.fasterxml.jackson.jr:jackson-jr-objects", "com.fasterxml.jackson.core:jackson-core", "tools.jackson.jr:jackson-jr-objects", "tools.jackson.core:jackson-core"), () -> {
+                    Map<String, Object> m = JsonUtil.mapFrom("{\"a\":1,\"b\":[true,\"x\"],\"c\":{\"d\":2.5}}");
+                    check(((Number) m.get("a")).intValue() == 1, "a != 1");
+                    check(((Number) ((Map<?, ?>) m.get("c")).get("d")).doubleValue() == 2.5, "nested map");
+                    check(((List<?>) m.get("b")).size() == 2, "nested list");
+                    // a plain map: in 5.7.x toJson rejects the jackson-jr 3 DeferredMap that mapFrom itself returns
+                    Map<String, Object> plain = new LinkedHashMap<>();
+                    plain.put("a", 1);
+                    plain.put("c", new LinkedHashMap<>(Map.of("d", 2.5)));
+                    plain.put("b", new ArrayList<>(List.of(true, "x")));
+                    String json = JsonUtil.toJson(plain);
+                    check(json.equals("{\"a\":1,\"c\":{\"d\":2.5},\"b\":[true,\"x\"]}"), "toJson " + json);
+                    return null;
+                });
+        test("JsonUtil: JSON to beans and back", "hazelcast", L("com.fasterxml.jackson.jr:jackson-jr-objects", "tools.jackson.jr:jackson-jr-objects"), () -> {
             Person p = JsonUtil.beanFrom("{\"name\":\"Ann\",\"age\":42}", Person.class);
             check("Ann".equals(p.name) && p.age == 42, "bean " + p.name + "/" + p.age);
             check(JsonUtil.toJson(p).contains("\"age\":42"), "bean to JSON");
@@ -428,7 +499,7 @@ public class SmokeTest {
             return null;
         });
         test("JsonUtil honours @JsonProperty on user classes", "hazelcast",
-                L("com.fasterxml.jackson.jr:jackson-jr-annotation-support"), () -> {
+                L("com.fasterxml.jackson.jr:jackson-jr-annotation-support", "tools.jackson.jr:jackson-jr-annotation-support"), () -> {
                     Renamed r = JsonUtil.beanFrom("{\"full_name\":\"Ann\"}", Renamed.class);
                     check("Ann".equals(r.name), "@JsonProperty not applied on read");
                     check(JsonUtil.toJson(r).contains("\"full_name\""), "@JsonProperty not applied on write");
@@ -673,6 +744,7 @@ public class SmokeTest {
             libRows.add(row);
         }
         long passed = RESULTS.stream().filter(r -> r.status == Status.PASS).count();
+        long skipped = RESULTS.stream().filter(r -> r.status == Status.SKIP).count();
         long testFailures = RESULTS.stream().filter(r -> r.status == Status.FAIL).count();
         int failed = (int) Math.max(testFailures, libFailures);
 
@@ -680,9 +752,10 @@ public class SmokeTest {
         md.append("# Smoke test report\n\n");
         md.append("- Jar: `").append(jar).append("`\n");
         md.append("- Hazelcast: ").append(bi.getVersion()).append(" (build ").append(bi.getBuild()).append(")\n");
+        md.append("- jackson-annotations on the classpath (the application's): ").append(annotationsVersion()).append('\n');
         md.append("- Java: ").append(System.getProperty("java.vendor")).append(' ').append(System.getProperty("java.version")).append('\n');
         md.append("- Result: **").append(failed == 0 ? "PASS" : "FAIL").append("** (").append(passed).append(" of ")
-          .append(RESULTS.size()).append(" tests passed)\n\n");
+          .append(RESULTS.size()).append(" tests passed, ").append(skipped).append(" skipped)\n\n");
         md.append("## Libraries\n\n");
         md.append("Version in jar: what the dependency listing found in the classes (verified against the declared version, "
                 + "or identified by API fingerprint). Metadata: what META-INF/maven/**/pom.properties says.\n\n");
@@ -704,18 +777,26 @@ public class SmokeTest {
         System.out.println(line);
         System.out.printf("%-62s %-28s %-10s %-7s %s%n", "LIBRARY", "VERSION IN JAR", "EXPECTED", "TESTS", "RESULT");
         System.out.println(line);
+        List<String> notBundled = new ArrayList<>();
         for (Map<String, Object> r : libRows) {
+            if ("NOT BUNDLED".equals(r.get("status"))) {
+                notBundled.add((String) r.get("library"));
+                continue;
+            }
             System.out.printf("%-62s %-28s %-10s %-7s %s%n", r.get("library"), trunc((String) r.get("version"), 28),
                     r.get("expected"), ((String) r.get("tests")).split(" ")[0], r.get("status"));
         }
         System.out.println(line);
+        if (!notBundled.isEmpty()) {
+            System.out.println("Not in this jar (tests skipped): " + String.join(", ", notBundled));
+        }
         for (Result r : RESULTS) {
-            if (r.status != Status.PASS) {
+            if (r.status == Status.FAIL) {
                 System.out.println(r.status + ": " + r.name + "  -> " + r.detail);
             }
         }
         System.out.println((failed == 0 ? "SMOKE TEST PASSED" : "SMOKE TEST FAILED") + " (" + passed + " of " + RESULTS.size()
-                + " tests passed)");
+                + " tests passed, " + skipped + " skipped)");
 
         String reportPath = System.getProperty("smoke.report");
         if (reportPath != null) {
@@ -773,6 +854,20 @@ public class SmokeTest {
             out.add(props.getProperty("version"));
         }
         return out;
+    }
+
+    static String annotationsVersion() {
+        try {
+            URL u = cls("com.fasterxml.jackson.annotation.JsonProperty").getProtectionDomain().getCodeSource().getLocation();
+            String f = u.getPath();
+            return f.substring(f.lastIndexOf('/') + 1);
+        } catch (Exception e) {
+            return "none";
+        }
+    }
+
+    static boolean bundled(String key) {
+        return LIBS.stream().filter(l -> l.key.equals(key)).findFirst().map(l -> packagePresent(l.pkg)).orElse(true);
     }
 
     static boolean packagePresent(String pkg) {
