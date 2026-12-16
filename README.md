@@ -21,6 +21,129 @@ This folder has tools to:
 
 Everything is local: nothing is published or installed into `~/.m2`.
 
+## Risks and potential issues of shipping custom dependencies
+
+Read this before using a repackaged jar anywhere. Each point is marked:
+
+- **[verified]**: demonstrated in this spike, with the evidence named;
+- **[not tested]**: a known gap, neither confirmed nor ruled out.
+
+### Support and ownership
+
+- **No vendor support.** A repackaged jar is not the artifact Hazelcast built and tested, and
+  Hazelcast does not support it (see the disclaimer). Whoever deploys it owns it, including every
+  rebuild for later Hazelcast releases and every incident in which a replaced library could be
+  involved.
+- **It no longer matches the published artifact.** [verified] The jar's bytes differ from the vendor
+  jar (`bin/replace-dep.sh` lists every changed entry). Checksum pinning, SBOMs, provenance
+  attestations, or repository policies that verify vendor artifacts will flag it or reject it.
+- **Licence terms.** Check the Enterprise agreement before modifying the binary or distributing the
+  modified copy, even internally. The replaced libraries' own licences apply. This is not legal
+  advice.
+
+### Runtime compatibility
+
+- **Missing classes or methods break at first use, not at build time.** [verified] Negative
+  control: downgrading classgraph to 4.8.20 left 3 methods that `IntegrityChecker` and Jet call
+  missing. The member then failed with `NoSuchMethodError` at start. The JVM loads classes lazily, so
+  a break in a library used by an optional feature (JDBC data connections use HikariCP, vector
+  collections use jvector) shows up only when that feature is first used. The linkage check
+  (`hzjar.py linkage`) finds these statically. Run it on every replacement.
+- **Requirements on libraries outside the jar.** [verified] Hazelcast leaves some packages
+  unrelocated, so the application supplies them:
+  - `com.fasterxml.jackson.annotation`: with the bundled jackson-jr upgraded from 2.19.2 to 2.23.1
+    and the application on jackson-annotations 2.18.1, Jet's `JsonUtil` fails with `NoSuchMethodError`
+    on `JsonAutoDetect$Value.construct`. The vendor jar works with 2.18.1.
+  - `org.slf4j`: the bundled HikariCP and jvector need slf4j-api. Without it, the *vendor* 5.6.0 jar
+    fails with `NoClassDefFoundError: org/slf4j/LoggerFactory` when a vector collection or a JDBC pool
+    is used.
+
+  An upgrade inside the jar can therefore force an upgrade in the customer's application. The linkage
+  check does not see this, because it only checks references into the jar. Only the smoke tests, and
+  the customer's own tests, do.
+- **Behaviour changes pass every static check.** [verified] Changed defaults, parsing rules or
+  output formats keep every signature intact. For example, in 5.7.2 `JsonUtil.toJson` rejects the map
+  that `JsonUtil.mapFrom` returns (a jackson-jr 3 `DeferredMap`). This is a vendor-jar behaviour,
+  shown here only to illustrate a change that the linkage check cannot catch. Code reached by
+  reflection or by class names in strings is not checked either.
+- **Major version jumps.** [not tested] snakeyaml-engine 2.10 to 3.2 passed the diff, the linkage
+  check and the smoke test. Its release notes and behavioural changes were not reviewed. Treat major
+  upgrades as code changes that need the customer's full regression suite.
+- **New transitive dependencies are not bundled.** [verified] `plan` warns when a new version
+  declares a dependency the jar lacks, but does not add it. The vendor jar already has such gaps:
+  5.6.0 bundles commons-statistics without commons-rng, and commons-numbers-fraction without
+  commons-numbers-core. The methods Hazelcast calls work, but `Fraction` cannot be loaded, and
+  reflecting over the distribution classes fails with `NoClassDefFoundError`.
+- **Different classes run on different JDKs.** [verified] The jar is multi-release. Hazelcast's own
+  classes target Java 17. jackson-core carries variants for Java 11, 17 and 21, and jvector's Panama
+  and native vector code sits under `META-INF/versions/20` and `22`. Each JDK selects different
+  classes. This spike ran on Temurin 21 only, so Java 17 and Java 22+ paths were **not tested**. A new
+  library must also target Java 17 or lower; the tools do not check this. The libraries upgraded here
+  are Java 8 bytecode.
+- **A library bundled twice.** [verified] In 5.5, 5.6 and 5.7.0, Jackson is bundled twice: under
+  `com.hazelcast.shaded`, and under `com.hazelcast.license.shaded` for decoding the license
+  (`LicenseExtractorV7`). Upgrading one copy leaves the other at its old version. A broken license
+  copy would stop members from starting, because the license is decoded at start.
+- **Partially bundled libraries become whole.** [verified] The vendor bundles only part of some
+  libraries (jctools: 154 of 356 classes in 5.7.2). A replacement bundles the whole new version: the
+  jar grows, and the extra classes are not exercised by any test.
+- **Service registrations.** [verified] A new version's `META-INF/services` files are bundled only if
+  the vendor jar had them. This is deliberate: it keeps woodstox from becoming the JVM-wide StAX
+  provider, and the smoke test checks that. A feature of the new version that depends on a new
+  service registration would not be wired up.
+
+### Cluster, clients and data
+
+- **The client is in the same jar.** [verified] `hazelcast-enterprise` contains the Java client, so
+  client applications that use the repackaged jar get the replaced libraries too.
+- **Not tested:** clusters that mix repackaged and vendor members, rolling upgrades, persistence and
+  hot restart, WAN replication, the CP subsystem, SQL, Management Center, and load or performance
+  testing. The smoke test covers start-up and the main code path of each bundled library, nothing
+  more.
+
+### Metadata, packaging and scanners
+
+- **Security scanners may report the wrong versions.** [verified] A jar holds only one
+  `pom.properties` per artifact. When a library is bundled twice and one copy is replaced, the
+  metadata describes the replaced copy. Even in the vendor 5.6.0 jar, the metadata says the license
+  jackson-core is 2.19.2, while its classes are 2.18.1. `THIRD-PARTY.txt` and `attribution.txt`
+  are not updated by the tools and become stale.
+- **OSGi manifest.** [verified, OSGi itself not tested] The vendor manifest is kept unchanged, and
+  its `Export-Package` and `Import-Package` headers describe the original contents. The jackson-core
+  2.23.1 upgrade adds 3 packages (`...fdp.v2_23_1`) and removes 1 (`...fdp.v2_19_2`), and the
+  manifest does not reflect that. In an OSGi container, packages or imports that the new version needs
+  may be missing.
+- **Signatures.** [verified] The 5.6.0 and 5.7.2 jars are not signed. If a future jar is,
+  repackaging invalidates the signature. The tools drop signature files rather than leave invalid
+  ones.
+
+### Supply chain and process
+
+- **Libraries come from Maven Central.** [verified] The Python downloader (`hzjar.py fetch`) does
+  not check checksums or signatures. Maven 3 (3.9.16 here) only warns on a checksum mismatch unless
+  run with `-C` (strict checksums), and it does not check PGP signatures. Build from a vetted internal
+  repository.
+- **Every Hazelcast release means a rebuild.** [verified] What is bundled changes between versions:
+  - 5.5 has no agrona or commons;
+  - 5.7.0 moved JSON support to Jackson 3 and also bundles Jackson 2 databind;
+  - 5.7.2 dropped the license-shaded Jackson copy.
+
+  A replacement recipe for one version does not carry over: re-list, re-plan and re-test. A Hazelcast
+  release or patch that fixes the same CVE replaces the custom jar.
+- **Scope tested.** Temurin 21 on macOS; vendor jars 5.5.0 to 5.7.2 (see the version table). Five
+  replacements on 5.6.0 and one on 5.7.2.
+
+### If it is used anyway
+
+1. Run `bin/selftest.sh` for the exact Hazelcast version, to show the recipe reproduces the vendor jar.
+2. Replace the fewest libraries possible, with the smallest version jump that fixes the issue.
+3. Require diff OK, linkage PASS and smoke PASS. Then run the customer's own regression, performance
+   and failover tests, on every JDK version and with every JSON or annotation library version the
+   applications use.
+4. Do not mix repackaged and vendor members in one cluster unless that has been tested.
+5. Record what was replaced, from which version to which, and why, and switch back to an official
+   Hazelcast release as soon as one ships the fix.
+
 ## Requirements
 
 - Maven 3.9+, Python 3.9+ (standard library only), a JDK 17 or 21 for the smoke test (picked
@@ -269,9 +392,9 @@ The tests are organised **by bundled library**. Each library gets two kinds of t
 | commons-statistics, commons-numbers | | the binomial calls vector search makes; gamma and regularized gamma (continued fraction) |
 | Hazelcast core | member, client, map, Jet job, XML config, shutdown | |
 
-The catalogue covers what different Hazelcast versions bundle. 5.7 moved to Jackson 3
-(`tools.jackson`, with a Jackson 2 core and databind still bundled) and dropped the license-shaded
-Jackson copy. Tests of libraries a jar does not bundle are skipped and the report lists them as "not
+The catalogue covers what different Hazelcast versions bundle. 5.7.0 moved to Jackson 3
+(`tools.jackson`, with a Jackson 2 core and databind still bundled), and 5.7.2 dropped the
+license-shaded Jackson copy. Tests of libraries a jar does not bundle are skipped and the report lists them as "not
 in this jar"; they do not fail the run.
 
 The classpath also carries `jackson-annotations` and `slf4j-api`, as a typical application would.
@@ -285,7 +408,7 @@ JDBC data connections fail: the bundled jvector and HikariCP log through an unre
 
 | version | result | notes |
 |---|---|---|
-| 5.7.0, 5.7.2 | PASS (33 and 32 of 33, 0 and 1 skipped) | Jackson 3 for JSON; no license-shaded Jackson |
+| 5.7.0, 5.7.2 | PASS (33 and 32 of 33, 0 and 1 skipped) | Jackson 3 for JSON; 5.7.2 has no license-shaded Jackson |
 | 5.6.0, 5.6.1 | PASS (30 of 33, 3 skipped) | Jackson 3 tests skipped |
 | 5.5.0, 5.5.7 | PASS (27 of 33, 6 skipped) | no agrona or commons bundled yet |
 | 5.3.8, 5.4.1 | FAIL at member start: *Invalid License Key* | the key tested with is not accepted by these versions; the library tests that need no cluster pass, the cluster tests are skipped. Run with a key valid for them (`HZ_LICENSEKEY=... bin/smoke-test.sh`) |
@@ -343,34 +466,6 @@ In 5.7.2, `JsonUtil.toJson` rejects the map that `JsonUtil.mapFrom` returns (a j
 Things the smoke tests show about the vendor jar itself (5.6.0): commons-statistics is bundled without
 commons-rng, and commons-numbers-fraction without commons-numbers-core. The methods Hazelcast calls
 work, but `Fraction` cannot be loaded and reflecting over the distribution classes fails.
-
-## Risks and limits (read before using this for a customer)
-
-- **Not endorsed, not supported.** See the disclaimer at the top: repackaging is not a practice
-  Hazelcast endorses, and the repackaged jar is not supported. It is not the artifact Hazelcast built
-  and tested. This spike only shows the technical feasibility.
-- **Licensing.** Check the customer's Enterprise agreement before modifying and redistributing the
-  binary internally. The new libraries' own licenses apply (new license files they ship are added);
-  `THIRD-PARTY.txt` and `attribution.txt` inside the jar are *not* updated and will be stale.
-- **Binary compatibility is not behavioural compatibility.** The linkage check catches missing
-  classes, methods, fields and abstract methods. It cannot see changed defaults or semantics, code
-  reached by reflection or by class name strings, or changed serialised formats. It also only checks
-  references into the jar: requirements the new version puts on libraries *outside* the jar (such as
-  the application's jackson-annotations, see above) are found only by the smoke tests. The smoke test covers
-  the main code paths only. Run the customer's own regression and performance suites on the
-  repackaged jar; major-version upgrades (e.g. snakeyaml-engine 3.x) deserve extra care even when
-  both checks pass.
-- **Metadata.** Only one `pom.properties` per artifact fits in a jar. When a library is bundled twice
-  and only one copy is replaced, the metadata now describes the replaced copy (the plan warns).
-  Scanners that rely on metadata will be wrong about the other copy, as they already are for the vendor
-  jar.
-- **Signed jars.** The 5.6.0 jar is not signed (no `META-INF/*.SF`). If a future one is, repackaging
-  necessarily invalidates the signature; signature files are dropped rather than left invalid.
-- **Filtered libraries.** When the vendor bundled only part of a library (jctools), the replacement
-  bundles all of the new version. Harmless, but the jar grows.
-- **Scope tested.** Hazelcast Enterprise 5.6.0, on Temurin 21 (macOS). Other versions should work
-  (everything is derived from the jar), but run `bin/selftest.sh` against them first. Mixing repackaged
-  and vendor members in one cluster was not tested.
 
 ## Layout
 
