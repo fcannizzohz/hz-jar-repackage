@@ -280,7 +280,18 @@ application. The default is the version matching the newest Jackson in the jar u
 5.6.0, 2.22 for 5.7.2). Set `SMOKE_JACKSON_ANNOTATIONS` to the version the application really uses. Without slf4j-api the vendor jar's vector collections and
 JDBC data connections fail: the bundled jvector and HikariCP log through an unrelocated `org.slf4j`.
 
-**Report.** A console table, plus `build/smoke-report-<jar>.md` and `.json`. One row per library with:
+**Hazelcast versions.** The test compiles against any 5.x jar: APIs that only some versions have
+(vector collections, Jackson 3) are called through reflection. Smoke test of the vendor jars:
+
+| version | result | notes |
+|---|---|---|
+| 5.7.0, 5.7.2 | PASS (33 and 32 of 33, 0 and 1 skipped) | Jackson 3 for JSON; no license-shaded Jackson |
+| 5.6.0, 5.6.1 | PASS (30 of 33, 3 skipped) | Jackson 3 tests skipped |
+| 5.5.0, 5.5.7 | PASS (27 of 33, 6 skipped) | no agrona or commons bundled yet |
+| 5.3.8, 5.4.1 | FAIL at member start: *Invalid License Key* | the key tested with is not accepted by these versions; the library tests that need no cluster pass, the cluster tests are skipped. Run with a key valid for them (`HZ_LICENSEKEY=... bin/smoke-test.sh`) |
+| 5.2.x | nothing to test | third-party libraries are not shaded into the jar; they are ordinary Maven dependencies |
+
+, plus `build/smoke-report-<jar>.md` and `.json`. One row per library with:
 the version in the jar (from the dependency listing: verified against the classes, or identified by
 fingerprint), the version the metadata claims, the expected version (`SMOKE_EXPECT`, which
 `replace-dep.sh` sets), tests passed, and PASS/FAIL. A library fails when any of its tests fails or

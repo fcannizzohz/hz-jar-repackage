@@ -6,9 +6,6 @@ import com.hazelcast.config.Config;
 import com.hazelcast.config.IndexType;
 import com.hazelcast.config.InMemoryXmlConfig;
 import com.hazelcast.config.InMemoryYamlConfig;
-import com.hazelcast.config.vector.Metric;
-import com.hazelcast.config.vector.VectorCollectionConfig;
-import com.hazelcast.config.vector.VectorIndexConfig;
 import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.core.HazelcastJsonValue;
@@ -21,11 +18,6 @@ import com.hazelcast.jet.pipeline.Sinks;
 import com.hazelcast.jet.pipeline.test.TestSources;
 import com.hazelcast.map.IMap;
 import com.hazelcast.query.Predicates;
-import com.hazelcast.vector.SearchOptions;
-import com.hazelcast.vector.SearchResults;
-import com.hazelcast.vector.VectorCollection;
-import com.hazelcast.vector.VectorDocument;
-import com.hazelcast.vector.VectorValues;
 
 import java.io.ByteArrayInputStream;
 import java.io.StringReader;
@@ -539,11 +531,11 @@ public class SmokeTest {
         // ---------------- classgraph ----------------
         test("classgraph API: scan a Hazelcast package", "direct", L("io.github.classgraph:classgraph"), () -> {
             Object cg = nw(S + "io.github.classgraph.ClassGraph");
-            call(cg, "acceptPackages", (Object) new String[]{"com.hazelcast.config.vector"});
+            call(cg, "acceptPackages", (Object) new String[]{"com.hazelcast.map"});
             Object sr = call(cg, "scan");
             try {
                 int n = (int) call(call(sr, "getAllClasses"), "size");
-                check(n >= 3, "classes found " + n);
+                check(n >= 10, "classes found " + n);
                 note(n + " classes");
             } finally {
                 call(sr, "close");
@@ -570,9 +562,13 @@ public class SmokeTest {
             }
             check(!(boolean) call(q, "offer", 99), "queue should be full");
             check(Integer.valueOf(0).equals(call(q, "poll")), "FIFO order");
-            Object m = nw(S + "org.jctools.maps.NonBlockingHashMap");
-            call(m, "put", "a", 1);
-            check(Integer.valueOf(1).equals(call(m, "get", "a")), "map get");
+            try {
+                Object m = nw(S + "org.jctools.maps.NonBlockingHashMap");
+                call(m, "put", "a", 1);
+                check(Integer.valueOf(1).equals(call(m, "get", "a")), "map get");
+            } catch (ClassNotFoundException e) {
+                note("jctools maps not bundled (filtered out before 5.5): queue only");
+            }
             return null;
         });
         test("agrona API: primitive map and expandable buffer", "direct", L("org.agrona:agrona"), () -> {
@@ -604,27 +600,46 @@ public class SmokeTest {
         test("vector collection: put documents and search nearest neighbours", "hazelcast",
                 L("io.github.jbellis:jvector-base", "org.apache.commons:commons-statistics-distribution"), () -> {
                     needCluster();
-                    VectorCollectionConfig vcc = new VectorCollectionConfig("vectors")
-                            .addVectorIndexConfig(new VectorIndexConfig().setMetric(Metric.EUCLIDEAN).setDimension(3));
-                    VectorCollection<Integer, String> vc = VectorCollection.getCollection(client, vcc);
-                    for (int i = 1; i <= 20; i++) {
-                        vc.putAsync(i, VectorDocument.of("doc" + i, VectorValues.of(new float[]{i, 1f, 0.5f})))
-                          .toCompletableFuture().join();
+                    // through reflection: vector collections exist only from 5.5, and the test must compile on older jars
+                    String V = "com.hazelcast.vector.";
+                    String VC = "com.hazelcast.config.vector.";
+                    Class<?> vcClass;
+                    try {
+                        vcClass = cls(V + "VectorCollection");
+                    } catch (ClassNotFoundException e) {
+                        throw new Skip("no vector collections in this Hazelcast version");
                     }
-                    vc.optimizeAsync().toCompletableFuture().join();
-                    SearchResults<Integer, String> res = vc.searchAsync(VectorValues.of(new float[]{20f, 1f, 0.5f}),
-                            SearchOptions.of(3, true, false)).toCompletableFuture().join();
-                    check(res.size() == 3, "results " + res.size());
-                    Integer top = res.results().next().getKey();
-                    check(top == 20, "nearest neighbour was " + top);
+                    Object idx = nw(VC + "VectorIndexConfig");
+                    call(idx, "setMetric", Enum.valueOf(cls(VC + "Metric").asSubclass(Enum.class), "EUCLIDEAN"));
+                    call(idx, "setDimension", 3);
+                    Object vcc = nw(VC + "VectorCollectionConfig", "vectors");
+                    call(vcc, "addVectorIndexConfig", idx);
+                    Object vc = call(vcClass, "getCollection", client, vcc);
+                    Class<?> values = cls(V + "VectorValues");
+                    for (int i = 1; i <= 20; i++) {
+                        Object doc = call(cls(V + "VectorDocument"), "of", "doc" + i, call(values, "of", (Object) new float[]{i, 1f, 0.5f}));
+                        join(call(vc, "putAsync", i, doc));
+                    }
+                    join(call(vc, "optimizeAsync"));
+                    Object opts = call(cls(V + "SearchOptions"), "of", 3, true, false);
+                    Object res = join(call(vc, "searchAsync", call(values, "of", (Object) new float[]{20f, 1f, 0.5f}), opts));
+                    int n = (int) call(res, "size");
+                    check(n == 3, "results " + n);
+                    Object top = call(call(call(res, "results"), "next"), "getKey");
+                    check(Integer.valueOf(20).equals(top), "nearest neighbour was " + top);
                     return null;
                 });
         test("jvector API: vector dot product", "direct", L("io.github.jbellis:jvector-base"), () -> {
-            Object vts = call(call(cls(S + "io.github.jbellis.jvector.vector.VectorizationProvider"), "getInstance"),
-                    "getVectorTypeSupport");
-            Object a = call(vts, "createFloatVector", (Object) new float[]{1f, 2f, 3f});
-            Object b = call(vts, "createFloatVector", (Object) new float[]{4f, 5f, 6f});
-            float dot = (float) call(cls(S + "io.github.jbellis.jvector.vector.VectorUtil"), "dotProduct", a, b);
+            Class<?> util = cls(S + "io.github.jbellis.jvector.vector.VectorUtil");
+            Object a = new float[]{1f, 2f, 3f};
+            Object b = new float[]{4f, 5f, 6f};
+            Object provider = call(cls(S + "io.github.jbellis.jvector.vector.VectorizationProvider"), "getInstance");
+            if (hasMethod(provider.getClass(), "getVectorTypeSupport")) {      // jvector 3.x: vectors are objects
+                Object vts = call(provider, "getVectorTypeSupport");
+                a = call(vts, "createFloatVector", a);
+                b = call(vts, "createFloatVector", b);
+            }
+            float dot = (float) call(util, "dotProduct", a, b);
             check(Math.abs(dot - 32f) < 1e-4, "dot " + dot);
             return null;
         });
@@ -998,6 +1013,20 @@ public class SmokeTest {
         } catch (Throwable t) {
             throw new RuntimeException(t);
         }
+    }
+
+    static boolean hasMethod(Class<?> type, String name) {
+        for (Method m : type.getMethods()) {
+            if (m.getName().equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** CompletionStage -> its value. */
+    static Object join(Object stage) throws Exception {
+        return call(call(stage, "toCompletableFuture"), "join");
     }
 
     static Throwable unwrap(Throwable t) {
