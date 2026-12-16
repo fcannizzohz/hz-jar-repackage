@@ -28,18 +28,32 @@ Read this before using a repackaged jar anywhere. Each point is marked:
 - **[verified]**: demonstrated in this spike, with the evidence named;
 - **[not tested]**: a known gap, neither confirmed nor ruled out.
 
+Each point also says whether it would still be a risk if Hazelcast shipped an **unshaded jar**: the
+same jar with the third-party libraries as ordinary Maven dependencies, which the customer upgrades
+by overriding versions in their own build. In short, an unshaded jar would remove the packaging risks
+(modified binary, metadata, signatures, missing dependencies). It would keep the risks of running a
+library version Hazelcast did not test, and it would add classpath conflicts with the application.
+
 ### Support and ownership
 
 - **No vendor support.** A repackaged jar is not the artifact Hazelcast built and tested, and
   Hazelcast does not support it (see the disclaimer). Whoever deploys it owns it, including every
   rebuild for later Hazelcast releases and every incident in which a replaced library could be
   involved.
+
+  **Unshaded jar:** smaller, but still there. Hazelcast's jar would be unchanged, but the combination of Hazelcast with the overridden library version would be one Hazelcast never tested. Whether that is supported is a question for Hazelcast; this spike did not check its policy.
+
 - **It no longer matches the published artifact.** [verified] The jar's bytes differ from the vendor
   jar (`bin/replace-dep.sh` lists every changed entry). Checksum pinning, SBOMs, provenance
   attestations, or repository policies that verify vendor artifacts will flag it or reject it.
+
+  **Unshaded jar:** no. Hazelcast's jar keeps its published checksum, and the new library is its upstream's own published artifact.
+
 - **Licence terms.** Check the Enterprise agreement before modifying the binary or distributing the
   modified copy, even internally. The replaced libraries' own licences apply. This is not legal
   advice.
+
+  **Unshaded jar:** mostly no. The Hazelcast binary is not modified. The replaced libraries' licences still apply.
 
 ### Runtime compatibility
 
@@ -49,6 +63,9 @@ Read this before using a repackaged jar anywhere. Each point is marked:
   a break in a library used by an optional feature (JDBC data connections use HikariCP, vector
   collections use jvector) shows up only when that feature is first used. The linkage check
   (`hzjar.py linkage`) finds these statically. Run it on every replacement.
+
+  **Unshaded jar:** yes, the same. Maven resolves a version override without checking that the classes and methods Hazelcast calls still exist, so the same `NoSuchMethodError` would surface at first use. A linkage check is needed either way.
+
 - **Requirements on libraries outside the jar.** [verified] Hazelcast leaves some packages
   unrelocated, so the application supplies them:
   - `com.fasterxml.jackson.annotation`: with the bundled jackson-jr upgraded from 2.19.2 to 2.23.1
@@ -61,45 +78,73 @@ Read this before using a repackaged jar anywhere. Each point is marked:
   An upgrade inside the jar can therefore force an upgrade in the customer's application. The linkage
   check does not see this, because it only checks references into the jar. Only the smoke tests, and
   the customer's own tests, do.
+
+  **Unshaded jar:** yes, and wider. Without shading, every bundled library sits on the application's classpath, and Maven picks one version for Hazelcast and the application together. A version conflict could then hit any of the ~20 libraries, not only `jackson-annotations` and `slf4j`. Isolating Hazelcast from the application's versions is what relocation is for.
+
 - **Behaviour changes pass every static check.** [verified] Changed defaults, parsing rules or
   output formats keep every signature intact. For example, in 5.7.2 `JsonUtil.toJson` rejects the map
   that `JsonUtil.mapFrom` returns (a jackson-jr 3 `DeferredMap`). This is a vendor-jar behaviour,
   shown here only to illustrate a change that the linkage check cannot catch. Code reached by
   reflection or by class names in strings is not checked either.
+
+  **Unshaded jar:** yes, the same. The new code runs either way.
+
 - **Major version jumps.** [not tested] snakeyaml-engine 2.10 to 3.2 passed the diff, the linkage
   check and the smoke test. Its release notes and behavioural changes were not reviewed. Treat major
   upgrades as code changes that need the customer's full regression suite.
+
+  **Unshaded jar:** yes, the same.
+
 - **New transitive dependencies are not bundled.** [verified] `plan` warns when a new version
   declares a dependency the jar lacks, but does not add it. The vendor jar already has such gaps:
   5.6.0 bundles commons-statistics without commons-rng, and commons-numbers-fraction without
   commons-numbers-core. The methods Hazelcast calls work, but `Fraction` cannot be loaded, and
   reflecting over the distribution classes fails with `NoClassDefFoundError`.
+
+  **Unshaded jar:** no. Maven resolves the new version's dependencies itself, although they can conflict with other versions on the classpath.
+
 - **Different classes run on different JDKs.** [verified] The jar is multi-release. Hazelcast's own
   classes target Java 17. jackson-core carries variants for Java 11, 17 and 21, and jvector's Panama
   and native vector code sits under `META-INF/versions/20` and `22`. Each JDK selects different
   classes. This spike ran on Temurin 21 only, so Java 17 and Java 22+ paths were **not tested**. A new
   library must also target Java 17 or lower; the tools do not check this. The libraries upgraded here
   are Java 8 bytecode.
+
+  **Unshaded jar:** yes, the same. Multi-release variants and Java baselines belong to the library, not to the shading.
+
 - **A library bundled twice.** [verified] In 5.5, 5.6 and 5.7.0, Jackson is bundled twice: under
   `com.hazelcast.shaded`, and under `com.hazelcast.license.shaded` for decoding the license
   (`LicenseExtractorV7`). Upgrading one copy leaves the other at its old version. A broken license
   copy would stop members from starting, because the license is decoded at start.
+
+  **Unshaded jar:** no. There would be one copy per artifact. The license decoder and the rest of Hazelcast would share it, so they would get the same version.
+
 - **Partially bundled libraries become whole.** [verified] The vendor bundles only part of some
   libraries (jctools: 154 of 356 classes in 5.7.2). A replacement bundles the whole new version: the
   jar grows, and the extra classes are not exercised by any test.
+
+  **Unshaded jar:** not applicable. A Maven dependency always brings the whole library.
+
 - **Service registrations.** [verified] A new version's `META-INF/services` files are bundled only if
   the vendor jar had them. This is deliberate: it keeps woodstox from becoming the JVM-wide StAX
   provider, and the smoke test checks that. A feature of the new version that depends on a new
   service registration would not be wired up.
 
+  **Unshaded jar:** yes, the opposite risk. All of a library's `META-INF/services` registrations would be active. For example, `woodstox-core-7.3.0.jar` registers itself for `javax.xml.stream.XMLInputFactory`, `XMLOutputFactory` and `XMLEventFactory` [verified]. On the classpath, it would replace the JDK's StAX implementation for the whole application.
+
 ### Cluster, clients and data
 
 - **The client is in the same jar.** [verified] `hazelcast-enterprise` contains the Java client, so
   client applications that use the repackaged jar get the replaced libraries too.
+
+  **Unshaded jar:** yes, the same. Client applications would resolve the overridden version too.
+
 - **Not tested:** clusters that mix repackaged and vendor members, rolling upgrades, persistence and
   hot restart, WAN replication, the CP subsystem, SQL, Management Center, and load or performance
   testing. The smoke test covers start-up and the main code path of each bundled library, nothing
   more.
+
+  **Unshaded jar:** yes, the same. These gaps come from the library change, not from how it is packaged.
 
 ### Metadata, packaging and scanners
 
@@ -108,14 +153,22 @@ Read this before using a repackaged jar anywhere. Each point is marked:
   metadata describes the replaced copy. Even in the vendor 5.6.0 jar, the metadata says the license
   jackson-core is 2.19.2, while its classes are 2.18.1. `THIRD-PARTY.txt` and `attribution.txt`
   are not updated by the tools and become stale.
+
+  **Unshaded jar:** no. Scanners and SBOM tools would read the real coordinates from the build. This is the main thing an unshaded jar fixes.
+
 - **OSGi manifest.** [verified, OSGi itself not tested] The vendor manifest is kept unchanged, and
   its `Export-Package` and `Import-Package` headers describe the original contents. The jackson-core
   2.23.1 upgrade adds 3 packages (`...fdp.v2_23_1`) and removes 1 (`...fdp.v2_19_2`), and the
   manifest does not reflect that. In an OSGi container, packages or imports that the new version needs
   may be missing.
+
+  **Unshaded jar:** a different risk. The manifest would not be stale, but its `Import-Package` version ranges might not admit the newer library version. Not tested.
+
 - **Signatures.** [verified] The 5.6.0 and 5.7.2 jars are not signed. If a future jar is,
   repackaging invalidates the signature. The tools drop signature files rather than leave invalid
   ones.
+
+  **Unshaded jar:** no. Hazelcast's jar would stay intact.
 
 ### Supply chain and process
 
@@ -123,6 +176,9 @@ Read this before using a repackaged jar anywhere. Each point is marked:
   not check checksums or signatures. Maven 3 (3.9.16 here) only warns on a checksum mismatch unless
   run with `-C` (strict checksums), and it does not check PGP signatures. Build from a vetted internal
   repository.
+
+  **Unshaded jar:** yes, the same. Any library upgrade downloads it from a repository, and the same mitigations apply.
+
 - **Every Hazelcast release means a rebuild.** [verified] What is bundled changes between versions:
   - 5.5 has no agrona or commons;
   - 5.7.0 moved JSON support to Jackson 3 and also bundles Jackson 2 databind;
@@ -130,6 +186,9 @@ Read this before using a repackaged jar anywhere. Each point is marked:
 
   A replacement recipe for one version does not carry over: re-list, re-plan and re-test. A Hazelcast
   release or patch that fixes the same CVE replaces the custom jar.
+
+  **Unshaded jar:** partly. Nothing would need rebuilding, but every override needs re-checking at each upgrade. A version pinned in `dependencyManagement` keeps winning, so it can silently *downgrade* a library that a later Hazelcast release had already upgraded.
+
 - **Scope tested.** Temurin 21 on macOS; vendor jars 5.5.0 to 5.7.2 (see the version table). Five
   replacements on 5.6.0 and one on 5.7.2.
 
