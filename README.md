@@ -37,6 +37,32 @@ By default the tools work on `hazelcast-enterprise` 5.6.0 from `~/.m2`. Use `HZ_
 another version, or `HZ_JAR=/path/to/hazelcast-enterprise-x.y.z.jar` for a specific jar (for example
 the one the customer deploys).
 
+### Use a different Hazelcast version
+
+Every command takes the version from `HZ_VERSION`, or the jar from `HZ_JAR`. The default is 5.6.0.
+
+```bash
+# a released version: taken from ~/.m2, or downloaded with Maven (your settings.xml must reach
+# the Hazelcast repository)
+HZ_VERSION=5.7.0 bin/list-deps.sh
+HZ_VERSION=5.7.0 bin/replace-dep.sh org.json:json:20261213
+HZ_VERSION=5.7.0 bin/smoke-test.sh                 # baseline: that version's vendor jar
+
+# or set it once for the shell session
+export HZ_VERSION=5.5.7
+bin/list-deps.sh && bin/selftest.sh
+
+# a jar file you already have (the version is read from the jar)
+HZ_JAR=/path/to/hazelcast-enterprise-5.6.1.jar bin/replace-dep.sh org.json:json:20261213
+bin/list-deps.sh /path/to/hazelcast-enterprise-5.6.1.jar
+```
+
+Bundled libraries and their versions change between releases, so run `bin/list-deps.sh` for the
+version you target before choosing what to replace. Run `bin/selftest.sh` once per new version: it
+proves the relocation rules still reproduce that version's vendor jar. The output jar name carries
+the version (`out/hazelcast-enterprise-5.7.0-json-20261213.jar`), so jars for different versions
+don't overwrite each other.
+
 ### See what is bundled
 
 ```bash
