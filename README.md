@@ -380,7 +380,7 @@ are called through reflection. Vendor jars:
 | 5.6.0, 5.6.1 | PASS: 30 of 33, Jackson 3 tests skipped |
 | 5.5.0, 5.5.7 | PASS: 27 of 33, no agrona or commons bundled |
 | 5.3.8, 5.4.1 | FAIL: the key used here gives *Invalid License Key* at member start, so the cluster tests are skipped; the others pass. Use a key valid for these versions |
-| 5.2.x | nothing to test: the libraries are ordinary dependencies, not shaded in |
+| 5.2.5 | Bundled libraries use the legacy `com.hazelcast` relocation. The patched JSON libraries passed linkage and a client smoke test against a 5.2.5 Community member on Java 8 (Azul Zulu 8u512) and Java 17. The available key was rejected at Enterprise member startup. |
 
 ## Results
 

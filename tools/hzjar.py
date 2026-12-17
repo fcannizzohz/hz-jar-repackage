@@ -296,8 +296,11 @@ class Jar:
 
 
 def shaded_prefixes(jar):
-    """Every directory prefix that ends with a 'shaded/' segment, e.g. com/hazelcast/shaded/."""
+    """Find modern shaded prefixes and the legacy com.hazelcast relocation."""
     pref = set()
+    if {"com/hazelcast/com/fasterxml/jackson/core/JsonFactory.class",
+        "com/hazelcast/org/json/JSONObject.class"} & jar.nameset:
+        pref.add("com/hazelcast/")
     for n in jar.classes():
         parts = n.split("/")
         for k, p in enumerate(parts[:-1]):
@@ -930,6 +933,7 @@ POM_RELOC = """<?xml version="1.0" encoding="UTF-8"?>
               </relocations>
               <transformers>
                 <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+{notice_transformers}
               </transformers>
               <filters>
                 <filter>
@@ -937,6 +941,7 @@ POM_RELOC = """<?xml version="1.0" encoding="UTF-8"?>
                   <excludes>
                     <exclude>module-info.class</exclude>
                     <exclude>META-INF/versions/*/module-info.class</exclude>
+{versioned_filter}
                     <exclude>META-INF/MANIFEST.MF</exclude>
                     <exclude>META-INF/*.SF</exclude>
                     <exclude>META-INF/*.DSA</exclude>
@@ -1052,11 +1057,16 @@ def vendor_relocation_rules(hz, prefix, extra_roots):
     """
     pkgs = set()
     relocated = []
+    requested_roots = tuple("/".join(r.split("/")[:3]) + "/" for roots in extra_roots for r in roots)
     for n in hz.classes(include_versioned=True):
         m = VERSIONED.match(n)
         p = m.group(2) if m else n
         if p.startswith(prefix):
-            pkgs.add(package_of(p[len(prefix):]))
+            original = p[len(prefix):]
+            # In older jars this prefix also contains Hazelcast's own implementation.
+            if prefix == "com/hazelcast/" and not original.startswith(requested_roots):
+                continue
+            pkgs.add(package_of(original))
             if not m:
                 relocated.append(n)
     fine = set(package_roots(p for p in pkgs if p))
@@ -1160,6 +1170,10 @@ def plan(jar_path, specs, out_dir, final_name, shade_version, extra_relocations=
 
     modules = []
     reloc_deps = []
+    notice_paths = set()
+    vendor_manifest = hz.read("META-INF/MANIFEST.MF").replace(b"\r\n", b"\n").split(b"\n\n", 1)[0]
+    multi_release = b"\nmulti-release: true\n" in b"\n" + vendor_manifest.lower() + b"\n"
+    versioned_filter = "" if multi_release else "                    <exclude>META-INF/versions/**</exclude>"
     for i, (prefix, items) in enumerate(sorted(per_prefix.items())):
         module = f"relocated-{i + 1}"
         modules.append(module)
@@ -1180,10 +1194,14 @@ def plan(jar_path, specs, out_dir, final_name, shade_version, extra_relocations=
 
         # Service files: keep only those the vendor kept (relocated). Hazelcast deliberately drops e.g.
         # META-INF/services/javax.xml.stream.* from woodstox so it never becomes the JVM-wide StAX provider.
+        mdir = out_dir / module
+        mdir.mkdir()
         svc_filters = []
+        notice_transformers = []
         for g, a, nv, _ in items:
+            dep = Jar(fetch(g, a, nv, quiet=True))
             dropped = []
-            for n in Jar(fetch(g, a, nv, quiet=True)).names:  # noqa: B007
+            for n in dep.names:
                 if not n.startswith("META-INF/services/") or n.endswith("/"):
                     continue
                 svc = n[len("META-INF/services/"):]
@@ -1199,6 +1217,23 @@ def plan(jar_path, specs, out_dir, final_name, shade_version, extra_relocations=
             if dropped:
                 warnings.append(f"{g}:{a}:{nv}: not bundling service files the vendor jar does not carry: "
                                 + ", ".join(d.split("/")[-1] for d in dropped))
+            # Keep distinct upstream notices that would collide with files in the vendor JAR.
+            for n in dep.names:
+                if not re.fullmatch(r"META-INF/[^/]*(?:LICENSE|NOTICE)[^/]*", n) or n not in hz.nameset:
+                    continue
+                data = dep.read(n)
+                if data == hz.read(n):
+                    continue
+                path = f"META-INF/repackaged-notices/{g}/{a}/{nv}/{n.rsplit('/', 1)[-1]}"
+                source = mdir / path
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes(data)
+                notice_paths.add(path)
+                dropped.append(n)
+                notice_transformers.append(
+                    '                <transformer implementation="org.apache.maven.plugins.shade.resource.IncludeResourceTransformer">'
+                    f"<resource>{x(path)}</resource><file>${{project.basedir}}/{x(path)}</file></transformer>")
+            if dropped:
                 ag, aa = ALIASES.get((g, a), (g, a))
                 svc_filters.append(
                     f"                <filter><artifact>{ag}:{aa}</artifact><excludes>"
@@ -1211,10 +1246,10 @@ def plan(jar_path, specs, out_dir, final_name, shade_version, extra_relocations=
       <groupId>{ALIASES.get((g, a), (g, a))[0]}</groupId><artifactId>{ALIASES.get((g, a), (g, a))[1]}</artifactId><version>{nv}</version>
       <exclusions><exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion></exclusions>
     </dependency>""" for g, a, nv, _ in items)
-        mdir = out_dir / module
-        mdir.mkdir()
         (mdir / "pom.xml").write_text(POM_RELOC.format(module=module, deps=deps, relocations=relocs,
                                                        extra_filters="\n".join(svc_filters),
+                                                       notice_transformers="\n".join(notice_transformers),
+                                                       versioned_filter=versioned_filter,
                                                        prefix_dots=prefix.replace("/", ".").rstrip(".")))
         reloc_deps.append(f"""    <dependency>
       <groupId>local.hzrepack</groupId><artifactId>{module}</artifactId><version>1</version>
@@ -1234,6 +1269,7 @@ def plan(jar_path, specs, out_dir, final_name, shade_version, extra_relocations=
 
     targets = sorted({r["prefix"] + root + "/" for r in replaced for root in (r["new_roots"] + r["old_roots"])})
     allowed = set(targets) | {"META-INF/MANIFEST.MF"}
+    allowed.update(notice_paths)
     for r in replaced:
         allowed.add(f"META-INF/maven/{r['g']}/{r['a']}/")
         allowed.update(r["license_files"])
