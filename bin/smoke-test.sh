@@ -38,7 +38,7 @@ for d in rep["dependencies"]:
         key = f"{d['g']}:{d['a']}"
         if loc["prefix"] == "com/hazelcast/license/shaded/":
             key = "license: " + key
-        elif loc["prefix"] != "com/hazelcast/shaded/":
+        elif loc["prefix"] not in ("com/hazelcast/shaded/", "com/hazelcast/"):   # the latter: 5.2.x
             continue
         fp = loc.get("fingerprint")
         if d["version"] and loc.get("api_match", 0) >= 0.98:

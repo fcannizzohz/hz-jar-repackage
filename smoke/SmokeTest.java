@@ -62,7 +62,9 @@ import java.util.concurrent.TimeUnit;
  */
 public class SmokeTest {
 
-    static final String S = "com.hazelcast.shaded.";
+    /** Where the bundled libraries live: com.hazelcast.shaded, or com.hazelcast itself in 5.2.x. */
+    static final String S = !packagePresent("com.hazelcast.shaded") && packagePresent("com.hazelcast.org.json")
+            ? "com.hazelcast." : "com.hazelcast.shaded.";
     static final String LS = "com.hazelcast.license.shaded.";
     static final String CORE = "com.hazelcast:hazelcast-enterprise";
     static final String LIC = "license: ";
@@ -689,6 +691,9 @@ public class SmokeTest {
 
     static int report(URL jar, BuildInfo bi) throws Exception {
         Map<String, String> expected = new LinkedHashMap<>();
+        List<String> unmatched = new ArrayList<>();
+        Set<String> bundledKeys = new LinkedHashSet<>();
+        LIBS.stream().filter(l -> packagePresent(l.pkg)).forEach(l -> bundledKeys.add(l.key));
         String exp = System.getenv("SMOKE_EXPECT");
         if (exp != null) {
             // g:a:v applies to every copy of the library; g:a:v@prefix to the copy under that relocation prefix
@@ -696,15 +701,22 @@ public class SmokeTest {
                 String[] at = gav.trim().split("@");
                 String[] p = at[0].split(":");
                 if (p.length != 3) {
+                    unmatched.add(gav);
                     continue;
                 }
                 String ga = p[0] + ":" + p[1];
                 String prefix = at.length > 1 ? at[1] : "";
-                if (prefix.isEmpty() || prefix.equals("com.hazelcast.shaded")) {
+                boolean found = false;
+                if ((prefix.isEmpty() || S.equals(prefix + ".")) && bundledKeys.contains(ga)) {
                     expected.put(ga, p[2]);
+                    found = true;
                 }
-                if (prefix.isEmpty() || prefix.equals("com.hazelcast.license.shaded")) {
+                if ((prefix.isEmpty() || LS.equals(prefix + ".")) && bundledKeys.contains(LIC + ga)) {
                     expected.put(LIC + ga, p[2]);
+                    found = true;
+                }
+                if (!found) {
+                    unmatched.add(gav);
                 }
             }
         }
@@ -761,7 +773,7 @@ public class SmokeTest {
         long passed = RESULTS.stream().filter(r -> r.status == Status.PASS).count();
         long skipped = RESULTS.stream().filter(r -> r.status == Status.SKIP).count();
         long testFailures = RESULTS.stream().filter(r -> r.status == Status.FAIL).count();
-        int failed = (int) Math.max(testFailures, libFailures);
+        int failed = (int) Math.max(testFailures, libFailures) + unmatched.size();
 
         StringBuilder md = new StringBuilder();
         md.append("# Smoke test report\n\n");
@@ -771,6 +783,9 @@ public class SmokeTest {
         md.append("- Java: ").append(System.getProperty("java.vendor")).append(' ').append(System.getProperty("java.version")).append('\n');
         md.append("- Result: **").append(failed == 0 ? "PASS" : "FAIL").append("** (").append(passed).append(" of ")
           .append(RESULTS.size()).append(" tests passed, ").append(skipped).append(" skipped)\n\n");
+        if (!unmatched.isEmpty()) {
+            md.append("**Expected but not found in this jar:** ").append(String.join(", ", unmatched)).append("\n\n");
+        }
         md.append("## Libraries\n\n");
         md.append("Version in jar: what the dependency listing found in the classes (verified against the declared version, "
                 + "or identified by API fingerprint). Metadata: what META-INF/maven/**/pom.properties says.\n\n");
@@ -804,6 +819,9 @@ public class SmokeTest {
         System.out.println(line);
         if (!notBundled.isEmpty()) {
             System.out.println("Not in this jar (tests skipped): " + String.join(", ", notBundled));
+        }
+        for (String gav : unmatched) {
+            System.out.println("FAIL: expected " + gav + ", but this test found no such library in the jar");
         }
         for (Result r : RESULTS) {
             if (r.status == Status.FAIL) {

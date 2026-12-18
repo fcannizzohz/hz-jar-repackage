@@ -67,7 +67,7 @@ tested, and it would add classpath conflicts with the application.
     JDBC pool.
 
   So an upgrade inside the jar can force an upgrade in the application. The linkage check only looks
-  at references into the jar and cannot see this; the smoke tests and the customer's own tests can.
+  at classes inside the jar and cannot see this; the smoke tests and the customer's own tests can.
   *Unshaded jar:* yes, and wider. Every library would share one version with the application, so a
   conflict could hit any of the 20, not just these two. Relocation exists to prevent that.
 - **Behaviour changes pass every static check.** [verified] A changed default, parsing rule or output
@@ -164,6 +164,9 @@ tested, and it would add classpath conflicts with the application.
 
 - Maven 3.9+, Python 3 (standard library only), and a JDK 17 or 21 for the smoke test. On macOS a
   HotSpot JDK is picked automatically; set `SMOKE_JAVA_HOME` to choose one.
+- A JDK with a `jmods` directory for the linkage check, which stops with an error without one. Some
+  JDK 24+ builds have none. It looks at `LINKAGE_JAVA_HOME`, `JAVA_HOME`, the macOS JDKs, then the `java`
+  on the PATH.
 - Access to Maven Central, and to the Hazelcast repository through your `settings.xml` if the vendor
   jar is not in `~/.m2` yet.
 - `HZ_LICENSEKEY` set to an Enterprise license for the smoke test. It is passed to the member config in
@@ -179,7 +182,8 @@ bin/replace-dep.sh org.json:json:20261213     # build, diff, linkage check, smok
 ```
 
 `replace-dep.sh` takes `groupId:artifactId:newVersion`, writes
-`out/hazelcast-enterprise-<version>-<label>.jar`, exits non-zero if any check fails, and ends with:
+`out/hazelcast-enterprise-<version>-<label>.jar` (the default label is `artifactId-newVersion`, plus
+the `@prefix` if one is given), exits non-zero if any check fails, and ends with:
 
 ```
 == summary for out/hazelcast-enterprise-5.6.0-json-20261213.jar
@@ -270,6 +274,7 @@ What it shows for 5.6.0:
 
 - The license jackson-core is 2.18.1, although the only jackson-core metadata in the jar says 2.19.2.
   `bin/selftest.sh` confirms it: re-shading 2.18.1 at that prefix reproduces the vendor classes.
+  A replacement removes the entries of the version really found, not only those of the declared one.
 - jctools and objenesis have no metadata. The fingerprint gives a range, and `bin/selftest.sh` pins
   them: jctools 4.0.5 and objenesis 3.4 reproduce the vendor classes byte for byte.
 - isorelax and xsdlib metadata comes from woodstox-core, which embeds them under its own
@@ -311,14 +316,16 @@ After the build the script runs four checks:
 | check   | what it proves |
 |---------|----------------|
 | diff    | every entry outside the replaced library and its metadata is byte-identical to the vendor jar |
-| linkage | every class, method and field that Hazelcast and the other bundled libraries use in the new library exists, and no concrete class misses an abstract method of a replaced supertype. Members inherited from JDK types are checked against the JDK's jmods. Only findings the vendor jar does not already have count |
+| linkage | every class, method and field that Hazelcast and the other bundled libraries use in the new library exists, and so does everything the new library uses in the rest of the jar; no concrete class misses an abstract method across that boundary. Members inherited from JDK types are checked against the JDK's jmods. Only findings the vendor jar does not already have count |
 | list    | the new jar's listing shows the new version, verified |
 | smoke   | `bin/smoke-test.sh` with the replaced libraries' expected versions |
 
 `bin/selftest.sh` re-shades every bundled library at its current version through `replace-dep.sh`.
 On 5.6.0 every copy reproduces the vendor classes byte for byte. jctools additionally gains the
-packages the vendor build filtered out, and the license jackson-core's `pom.properties` changes to say
-2.18.1. This shows the generated rules are the vendor's, so an upgrade changes the library and nothing
+packages the vendor build filtered out, the license jackson-core's `pom.properties` changes to say
+2.18.1, and libraries whose LICENSE or NOTICE differs from the vendor's file of the same name add theirs
+under `META-INF/repackaged-notices/`. It exits non-zero if any library is not reproduced, and keeps that
+library's work folder and log in `build/`. This shows the generated rules are the vendor's, so an upgrade changes the library and nothing
 else.
 
 ## The smoke test: `bin/smoke-test.sh [jar]`
@@ -358,7 +365,8 @@ The report goes to the console and to `build/smoke-report-<jar>.md` and `.json`.
 shows the version found in the classes (verified, or identified by fingerprint), the version the
 metadata claims (or the closest version with its API match, when nothing matches exactly), the
 expected version (`SMOKE_EXPECT`, which `replace-dep.sh` sets), tests passed and
-PASS or FAIL. A library fails if any of its tests fails or its version is not the expected one. A row
+PASS or FAIL. A library fails if any of its tests fails or its version is not the expected one. The
+run also fails if `SMOKE_EXPECT` names a library that is not found in the jar. A row
 per test follows, with its time and error.
 
 ```
@@ -380,7 +388,7 @@ are called through reflection. Vendor jars:
 | 5.6.0, 5.6.1 | PASS: 30 of 33, Jackson 3 tests skipped |
 | 5.5.0, 5.5.7 | PASS: 27 of 33, no agrona or commons bundled |
 | 5.3.8, 5.4.1 | FAIL: the key used here gives *Invalid License Key* at member start, so the cluster tests are skipped; the others pass. Use a key valid for these versions |
-| 5.2.5 | Bundled libraries use the legacy `com.hazelcast` relocation. The patched JSON libraries passed linkage and a client smoke test against a 5.2.5 Community member on Java 8 (Azul Zulu 8u512) and Java 17. The available key was rejected at Enterprise member startup. |
+| 5.2.5 | Bundled libraries use the legacy `com.hazelcast` relocation. The patched JSON libraries passed linkage and a client smoke test against a 5.2.5 Community member on Java 8 (Azul Zulu 8u512) and Java 17. The available key was rejected at Enterprise member startup, so `bin/smoke-test.sh` skips the cluster tests; its tests of the bundled libraries run and pass. |
 
 ## Results
 

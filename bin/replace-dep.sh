@@ -18,8 +18,8 @@
 #                 repackaged  : maven-shade-plugin merges the vendor jar minus the old library + relocated-N
 #   2. build    mvn package
 #   3. diff     only the replaced library (and its metadata) may differ from the vendor jar
-#   4. linkage  every reference from Hazelcast (and the other bundled libs) into the new library
-#               must resolve: missing classes / methods / fields = binary incompatibility
+#   4. linkage  every reference from Hazelcast (and the other bundled libs) into the new library,
+#               and from the new library to the rest of the jar, must resolve: missing classes / methods / fields = binary incompatibility
 #   5. list     re-run the dependency listing on the new jar
 #   6. smoke    start a member + client from the new jar (bin/smoke-test.sh), needs HZ_LICENSEKEY
 # The result is written to out/hazelcast-enterprise-<version>-<label>.jar
@@ -32,15 +32,16 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --label) LABEL="$2"; shift 2 ;;
     --no-smoke) SMOKE=0; shift ;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
     *) SPECS+=("$1"); shift ;;
   esac
 done
-[[ ${#SPECS[@]} -gt 0 ]] || { sed -n '2,30p' "$0"; exit 2; }
+[[ ${#SPECS[@]} -gt 0 ]] || { sed -n '2,25p' "$0"; exit 2; }
 
 JAR="$(resolve_hz_jar)"
 if [[ -z "$LABEL" ]]; then
-  LABEL=$(printf '%s\n' "${SPECS[@]}" | sed -E 's/@.*//; s/^[^:]+:([^:]+):(.*)$/\1-\2/' | paste -sd_ -)
+  # the @prefix is part of the name: the same version under two prefixes gives two different jars
+  LABEL=$(printf '%s\n' "${SPECS[@]}" | sed -E 's/@com\.hazelcast\./-/; s/@/-/; s/^[^:]+:([^:]+):(.*)$/\1-\2/' | paste -sd_ -)
 fi
 mkdir -p "$ROOT/build"
 WORK="$ROOT/build/repack-$LABEL"
@@ -78,7 +79,7 @@ while IFS= read -r a; do ALLOWED+=(--allowed "$a"); done < <(python3 -c '
 import json,sys
 for a in json.load(open(sys.argv[1]))["diff_allowed"]: print(a)' "$WORK/plan.json")
 DIFF_OK=0
-"${HZJAR[@]}" diff "$JAR" "$OUT" "${ALLOWED[@]}" || DIFF_OK=1
+"${HZJAR[@]}" diff "$JAR" "$OUT" "${ALLOWED[@]}" --json "$WORK/diff.json" || DIFF_OK=1
 
 echo "== 4. linkage check (only findings that the vendor jar does not already have)"
 TARGETS=()

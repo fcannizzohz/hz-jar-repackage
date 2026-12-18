@@ -17,6 +17,7 @@ import io
 import json
 import os
 import re
+import shutil
 import struct
 import sys
 import urllib.request
@@ -437,6 +438,35 @@ def fingerprint(hz, location, g, a, limit=30, around=None):
     return [v for s, v in scored if s == best and s > 0], best
 
 
+def claim_fingerprinted_entries(hz, loc, g, a, versions):
+    """The entries of a location were matched against the declared version of the library. When the classes
+    are really another version, also claim the entries only that version has (e.g. jackson-core's
+    internal/shaded/fdp/v2_18_1 package), or a replacement would leave them behind in the new jar."""
+    entries = set(loc["entries"])
+    for v in versions:
+        for m in match_artifact(hz, fetch(g, a, v, quiet=True), [loc["prefix"]] if loc["prefix"] else []):
+            if m["prefix"] == loc["prefix"]:
+                entries.update(m["entries"])
+                loc["roots"] = package_roots(loc["roots"] + m["roots"])
+                loc["services"].update(m["services"])
+    loc["entries"] = sorted(entries)
+    loc["entries_count"] = len(entries)
+
+
+def unclaimed_classes(hz, rep, loc):
+    """Classes in the packages of the library at this location that no bundled library accounts for.
+    Hazelcast's modules do not count: the license extractor's jar contains its own copy of Jackson."""
+    claimed = {e for d in rep["dependencies"] if not d["g"].startswith("com.hazelcast")
+               for other in d["locations"] for e in other["entries"]}
+    packages = tuple(loc["prefix"] + r + "/" for r in loc["roots"] if r)
+    out = []
+    for n in hz.classes(include_versioned=True):
+        m = VERSIONED.match(n)
+        if n not in claimed and packages and (m.group(2) if m else n).startswith(packages):
+            out.append(n)
+    return out
+
+
 def analyse(jar_path, do_fingerprint=False):
     hz = Jar(jar_path)
     prefixes = shaded_prefixes(hz)
@@ -518,6 +548,8 @@ def analyse(jar_path, do_fingerprint=False):
                 res = fingerprint(hz, loc, rec["g"], rec["a"], around=rec["version"])
                 if res:
                     loc["fingerprint"] = {"versions": res[0], "score": round(res[1], 3)}
+                    claim_fingerprinted_entries(hz, loc, rec["g"], rec["a"], res[0])
+                    attributed.update(loc["entries"])
 
     # pom.properties carried inside another library's jar (that library embeds it re-shaded)
     for rec in deps:
@@ -622,7 +654,7 @@ def print_report(rep, verbose=False):
 # --------------------------------------------------------------------------------------------
 
 class JdkClasses:
-    """Read JDK class files from the jmods of a JDK (LINKAGE_JAVA_HOME, JAVA_HOME or macOS JDK 21/17),
+    """Read JDK class files from the jmods of a JDK (LINKAGE_JAVA_HOME, JAVA_HOME, macOS JDK 21/17, java on PATH),
     so that members inherited from JDK types can be verified too."""
 
     def __init__(self):
@@ -637,6 +669,9 @@ class JdkClasses:
                                             text=True).stdout.strip())
             except Exception:  # noqa: BLE001
                 pass
+        java = shutil.which("java")
+        if java:
+            homes.append(str(Path(java).resolve().parent.parent))
         for h in homes:
             if h and (Path(h) / "jmods" / "java.base.jmod").is_file():
                 self._zips = [zipfile.ZipFile(p) for p in sorted((Path(h) / "jmods").glob("*.jmod"))]
@@ -658,7 +693,8 @@ class JdkClasses:
 
 
 def linkage(jar_path, targets, consumers_exclude=None):
-    """Check that every reference *into* the target packages resolves.
+    """Check that every reference into the target packages resolves, and every reference the targets
+    make to the rest of the jar.
 
     targets: list of class-path prefixes (e.g. com/hazelcast/shaded/org/snakeyaml/engine/).
     Returns dict with missing classes, missing members, unimplemented abstract methods and
@@ -670,6 +706,16 @@ def linkage(jar_path, targets, consumers_exclude=None):
         index[n[:-6]] = n
 
     jdk = JdkClasses()
+    if not jdk.source:
+        # every class inherits from java.lang.Object: without the JDK no method can be proved missing
+        raise SystemExit("linkage check not possible: no JDK with a jmods directory found (some JDK 24+ builds have none). "
+                         "Set LINKAGE_JAVA_HOME to a JDK 17 or 21.")
+    prefixes = shaded_prefixes(jar)
+
+    def should_be_in_jar(consumer, ref):
+        """A class missing from the jar that a target refers to: is it a broken reference (relocated name, or
+        a library that is bundled but was referenced by its original name) or just an external class?"""
+        return ref.startswith("com/hazelcast/") or any(consumer.startswith(p) and p + ref in index for p in prefixes)
 
     def info(cname):
         e = index.get(cname)
@@ -716,17 +762,16 @@ def linkage(jar_path, targets, consumers_exclude=None):
         consumer_is_target = in_targets(cname)
         for ref in ci.class_refs:
             if consumer_is_target:
-                if ref not in index and not ref.startswith(JDK_PREFIXES):
-                    external_refs[ref].add(cname)
+                if ref not in index:
+                    if should_be_in_jar(cname, ref):
+                        missing_classes[ref].add(cname)
+                    elif not ref.startswith(JDK_PREFIXES):
+                        external_refs[ref].add(cname)
             elif in_targets(ref) and ref not in index:
                 missing_classes[ref].add(cname)
-        if consumer_is_target:
-            continue
         for kind, owner, name, desc in ci.member_refs:
-            if not in_targets(owner):
-                continue
-            if owner not in index:
-                missing_classes[owner].add(cname)
+            # owners missing from the jar are covered by class_refs above
+            if owner not in index or not (consumer_is_target or in_targets(owner)):
                 continue
             r = find_member(owner, name, desc, kind)
             key = f"{owner}.{name}{desc if kind != 'field' else ':' + desc}"
@@ -734,7 +779,8 @@ def linkage(jar_path, targets, consumers_exclude=None):
                 missing_members[key].add(cname)
             elif r.startswith("unverifiable"):
                 unverifiable[key].add(cname)
-        # abstract methods inherited from target types that this concrete class does not implement
+        # abstract methods that this concrete class does not implement, across the target boundary:
+        # inherited from a target type, or by a target class from a type elsewhere in the jar
         if not ci.is_abstract() and not ci.is_interface():
             supers = []
             todo = [ci.super] + list(ci.interfaces)
@@ -750,13 +796,14 @@ def linkage(jar_path, targets, consumers_exclude=None):
                 supers.append(si)
                 todo.append(si.super)
                 todo.extend(si.interfaces)
-            if any(in_targets(s.name) for s in supers):
+            across = {s.name for s in supers if s.name in index and in_targets(s.name) != consumer_is_target}
+            if across:
                 implemented = {(n, d) for n, d, acc in ci.methods if not acc & 0x0400}
                 for s in supers:
                     if not s.is_interface():
                         implemented |= {(n, d) for n, d, acc in s.methods if not acc & 0x0400}
                 for s in supers:
-                    if not in_targets(s.name):
+                    if s.name not in across:
                         continue
                     for n, d, acc in s.methods:
                         if acc & 0x0400 and (n, d) not in implemented:
@@ -793,7 +840,7 @@ def print_linkage(rep, title):
     problems = 0
     for key, label in (("missing_classes", "Referenced classes that do not exist"),
                        ("missing_members", "Referenced methods/fields that do not exist"),
-                       ("abstract_gaps", "Concrete classes missing abstract methods of a target supertype")):
+                       ("abstract_gaps", "Concrete classes missing abstract methods of a supertype")):
         items = rep[key]
         if items:
             problems += len(items)
@@ -807,7 +854,7 @@ def print_linkage(rep, title):
         print(f"   Members that could not be verified (hierarchy leaves the jar and the JDK): {len(rep['unverifiable'])}")
         for k in list(rep["unverifiable"])[:10]:
             print(f"     - {k}")
-    print(f"   JDK classes resolved from: {rep.get('jdk') or 'not available (JDK-inherited members unverifiable)'}")
+    print(f"   JDK classes resolved from: {rep['jdk']}")
     if rep["external_refs"]:
         print(f"   Classes outside the jar and the JDK referenced by the targets: {len(rep['external_refs'])}"
               " (optional integrations are normal; new ones need review)")
@@ -1044,7 +1091,7 @@ POM_FINAL = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
-def vendor_relocation_rules(hz, prefix, extra_roots):
+def vendor_relocation_rules(hz, prefix, extra_roots, bundled_roots=()):
     """Reconstruct the relocation patterns the vendor used under `prefix`.
 
     Patterns are package roots cut at three segments (com.ctc.wstx, com.fasterxml.jackson,
@@ -1053,8 +1100,13 @@ def vendor_relocation_rules(hz, prefix, extra_roots):
     so patterns that are too fine leave such strings unrelocated.
     Sub-packages that the vendor's relocated classes still reference *unrelocated* (Hazelcast keeps
     com.fasterxml.jackson.annotation public so users can annotate their own classes) become excludes.
+    bundled_roots: package roots of every library bundled under `prefix`. The legacy com.hazelcast prefix also
+    holds Hazelcast's own classes, so there they tell the libraries apart; all of them are needed, not just
+    the replaced ones, because libraries refer to each other (woodstox to stax2, everit to org.json).
     Returns (roots, {root: [excluded sub-package path, ...]}).
     """
+    if prefix == "com/hazelcast/":
+        extra_roots = list(extra_roots) + list(bundled_roots)
     pkgs = set()
     relocated = []
     requested_roots = tuple("/".join(r.split("/")[:3]) + "/" for roots in extra_roots for r in roots)
@@ -1096,7 +1148,6 @@ def plan(jar_path, specs, out_dir, final_name, shade_version, extra_relocations=
     hz_version = rep["hazelcast_version"]
     out_dir = Path(out_dir)
     if out_dir.exists():
-        import shutil
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True)
 
@@ -1139,6 +1190,16 @@ def plan(jar_path, specs, out_dir, final_name, shade_version, extra_relocations=
         for loc in locs:
             if loc["prefix"] == "":
                 raise SystemExit(f"{g}:{a} is not relocated in the vendor jar; replacing it is out of scope for this tool")
+            stale = unclaimed_classes(hz, rep, loc)
+            if stale:
+                exact = loc.get("api_match") == 1.0 or (loc.get("fingerprint") or {}).get("score") == 1.0
+                if not exact:
+                    raise SystemExit(f"{len(stale)} classes in the packages of {g}:{a} under {loc['prefix']} do not belong to "
+                                     "the version identified, and would stay in the new jar next to the replacement "
+                                     f"(is Maven Central reachable to fingerprint the version?), e.g. {stale[0]}")
+                # the version is certain, so these are not the library's (Hazelcast adds its own to jvector)
+                warnings.append(f"{len(stale)} classes in the packages of {g}:{a} are not part of that library "
+                                f"and are kept, e.g. {stale[0]}")
             per_prefix[loc["prefix"]].append((g, a, nv, new_roots))
             excludes.extend(loc["entries"])
             excludes.append(f"META-INF/maven/{g}/{a}/**")
@@ -1177,7 +1238,9 @@ def plan(jar_path, specs, out_dir, final_name, shade_version, extra_relocations=
     for i, (prefix, items) in enumerate(sorted(per_prefix.items())):
         module = f"relocated-{i + 1}"
         modules.append(module)
-        roots, excl = vendor_relocation_rules(hz, prefix, [nr for _, _, _, nr in items])
+        bundled_roots = [l["roots"] for d in rep["dependencies"] if not d["g"].startswith("com.hazelcast")
+                         for l in d["locations"] if l["prefix"] == prefix]
+        roots, excl = vendor_relocation_rules(hz, prefix, [nr for _, _, _, nr in items], bundled_roots)
         relocs = []
         for r in roots:
             ex = "".join(f"<exclude>{(r + '/' + e).replace('/', '.')}.*</exclude>" for e in excl.get(r, []))
@@ -1320,6 +1383,7 @@ def main():
     p.add_argument("repackaged")
     p.add_argument("--allowed", action="append", default=[],
                    help="path prefixes that are expected to change; anything else changing is an error")
+    p.add_argument("--json", help="also write the entry lists to this file")
 
     args = ap.parse_args()
     if args.cmd == "list":
@@ -1344,6 +1408,8 @@ def main():
         sys.exit(1 if problems else 0)
     elif args.cmd == "diff":
         d = jar_diff(args.original, args.repackaged)
+        if args.json:
+            Path(args.json).write_text(json.dumps(d, indent=2))
         print(f"== Jar diff\n   unchanged entries: {d['unchanged']}")
         for key in ("removed", "added", "changed"):
             print(f"   {key}: {len(d[key])}")
